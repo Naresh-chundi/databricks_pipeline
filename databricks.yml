@@ -1,0 +1,101 @@
+bundle:
+  name: credit_limit_watch
+
+variables:
+  catalog:
+    default: workspace
+  schema:
+    default: credit_limit_watch
+  raw_volume:
+    description: Volume that holds the raw files, in folders transactions/ and customers/
+    default: landing
+  generate_sample_data:
+    default: "true"
+  reader_group:
+    description: Group that may read the final report. Leave empty to grant nothing.
+    default: ""
+
+targets:
+  # Practice: the project writes its own raw files into a Databricks volume.
+  free:
+    default: true
+    workspace:
+      host: https://YOUR-WORKSPACE.cloud.databricks.com  # <-- change this
+    variables:
+      reader_group: account users
+
+  # Real S3: raw files arrive in your bucket. Run setup/s3_access.sql first.
+  s3:
+    workspace:
+      host: https://YOUR-WORKSPACE.cloud.databricks.com  # <-- change this
+    variables:
+      schema: credit_limit_watch_s3
+      raw_volume: raw_s3
+      generate_sample_data: "false"
+
+x-parameters: &parameters
+  - name: catalog
+    default: ${var.catalog}
+  - name: schema
+    default: ${var.schema}
+  - name: raw_path
+    default: /Volumes/${var.catalog}/${var.schema}/${var.raw_volume}
+  - name: src_path
+    default: ${workspace.file_path}/src
+  - name: generate_sample_data
+    default: ${var.generate_sample_data}
+  - name: reader_group
+    default: ${var.reader_group}
+  - name: business_date
+    default: "{{job.trigger.time.iso_date}}"  # override to rebuild a date
+
+resources:
+  jobs:
+    credit_limit_watch:
+      name: ${var.schema}
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 0 7 * * ?"  # every day at 7:00 AM
+        timezone_id: Asia/Kolkata
+        pause_status: UNPAUSED
+      parameters: *parameters
+      tasks:
+        - task_key: setup
+          notebook_task: {notebook_path: ./src/00_setup.py}
+        - task_key: generate_data
+          depends_on: [{task_key: setup}]
+          notebook_task: {notebook_path: ./src/01_generate_data.py}
+        - task_key: bronze
+          depends_on: [{task_key: generate_data}]
+          max_retries: 1  # lets Auto Loader restart after it records a new column
+          notebook_task: {notebook_path: ./src/02_bronze.py}
+        - task_key: silver_transactions
+          depends_on: [{task_key: bronze}]
+          notebook_task: {notebook_path: ./src/03_silver_transactions.py}
+        - task_key: silver_customers_scd2
+          depends_on: [{task_key: bronze}]
+          notebook_task: {notebook_path: ./src/04_silver_customers_scd2.py}
+        - task_key: gold_exposure
+          depends_on: [{task_key: silver_transactions}, {task_key: silver_customers_scd2}]
+          notebook_task: {notebook_path: ./src/05_gold_exposure.py}
+        - task_key: limit_change_audit
+          depends_on: [{task_key: silver_customers_scd2}]
+          notebook_task: {notebook_path: ./src/07_limit_change_audit.py}
+        - task_key: quality_checks
+          depends_on: [{task_key: gold_exposure}]
+          notebook_task: {notebook_path: ./src/06_quality_checks.py}
+        - task_key: publish_report
+          depends_on: [{task_key: quality_checks}]
+          notebook_task: {notebook_path: ./src/08_publish_report.py}
+
+    maintenance:
+      name: ${var.schema}_maintenance
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 0 10 ? * SUN"  # every Sunday at 10:00 AM
+        timezone_id: Asia/Kolkata
+        pause_status: UNPAUSED
+      parameters: *parameters
+      tasks:
+        - task_key: maintenance
+          notebook_task: {notebook_path: ./src/09_maintenance.py}
